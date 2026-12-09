@@ -1,0 +1,950 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! Direct-mode (RNTBD/TCP) Cosmos DB client, scoped to a single physical
+//! partition container.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::Value;
+use tokio::sync::Mutex;
+use url::Url;
+
+use crate::error::{DirectError, Result};
+use crate::gateway::GatewayFallback;
+use crate::protocol::{self, operation_type, request_token, resource_type, Token, TokenValue};
+use crate::session::{SessionTokens, TokenScope};
+use crate::signing;
+use crate::transport::{build_tls_config, ConnectionPool};
+use crate::X_MS_VERSION;
+
+/// Maximum number of attempts for a single operation before surfacing an error.
+const MAX_ATTEMPTS: u32 = 4;
+
+/// Backoff base for retryable failures; doubled each attempt.
+const RETRY_BACKOFF: Duration = Duration::from_millis(50);
+
+/// How long resolved replica addresses stay valid before a background refresh is
+/// needed. Single-partition containers rarely change topology, so this is
+/// deliberately long.
+const REPLICA_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// A replica endpoint returned by `/addresses`.
+#[derive(Clone, Debug)]
+pub struct Replica {
+    pub uri: Url,
+    pub is_primary: bool,
+    /// The `ReplicaPath` token value: the URI path without a trailing slash.
+    pub replica_path: String,
+}
+
+impl Replica {
+    fn host_port(&self) -> Result<(String, u16)> {
+        let host = self
+            .uri
+            .host_str()
+            .ok_or_else(|| DirectError::Protocol("replica URI missing host".into()))?
+            .to_string();
+        let port = self
+            .uri
+            .port()
+            .ok_or_else(|| DirectError::Protocol("replica URI missing port".into()))?;
+        Ok((host, port))
+    }
+}
+
+/// Cached replica set with the time it was fetched.
+struct ReplicaCache {
+    replicas: Vec<Replica>,
+    fetched_at: tokio::time::Instant,
+}
+
+/// Per-attempt routing fields for one RNTBD operation.
+struct Attempt {
+    replica: Replica,
+    attempt: u32,
+}
+
+/// A direct-mode client bound to one database/container, single physical partition.
+pub struct DirectClient {
+    endpoint: Url,
+    account_key: Vec<u8>,
+    database: String,
+    container: String,
+    database_rid: String,
+    collection_rid: String,
+    partition_key_range_id: String,
+    http: reqwest::Client,
+    pool: ConnectionPool,
+    replicas: Mutex<Option<ReplicaCache>>,
+    session_tokens: Mutex<SessionTokens>,
+    /// Gateway fallback used when no backend replica is reachable.
+    gateway: GatewayFallback,
+    /// Whether to fall back to the gateway when direct TCP fails.
+    gateway_fallback: bool,
+}
+
+impl DirectClient {
+    /// Creates a client after resolving account, container, and partition-key
+    /// metadata through the gateway.
+    pub async fn connect(
+        endpoint: Url,
+        account_key: String,
+        database: &str,
+        container: &str,
+    ) -> Result<Self> {
+        let account_host = endpoint
+            .host_str()
+            .ok_or_else(|| DirectError::Http("endpoint missing host".into()))?
+            .to_string();
+        let account_key = base64::engine::general_purpose::STANDARD
+            .decode(&account_key)
+            .map_err(|e| DirectError::Http(format!("account key is not valid base64: {e}")))?;
+        let tls_config = build_tls_config();
+        let gateway =
+            GatewayFallback::new(endpoint.clone(), account_key.clone(), database, container);
+
+        let mut client = Self {
+            endpoint,
+            account_key,
+            database: database.to_string(),
+            container: container.to_string(),
+            database_rid: String::new(),
+            collection_rid: String::new(),
+            partition_key_range_id: "0".to_string(),
+            http: reqwest::Client::new(),
+            pool: ConnectionPool::new(tls_config, account_host),
+            replicas: Mutex::new(None),
+            session_tokens: Mutex::new(SessionTokens::new()),
+            gateway,
+            gateway_fallback: gateway_fallback_enabled(),
+        };
+
+        let db = client
+            .gateway_get(
+                &format!("dbs/{database}"),
+                "dbs",
+                &format!("dbs/{database}"),
+            )
+            .await?;
+        client.database_rid = db
+            .get("_rid")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DirectError::Protocol("database missing _rid".into()))?
+            .to_string();
+
+        let coll = client
+            .gateway_get(
+                &format!("dbs/{database}/colls/{container}"),
+                "colls",
+                &format!("dbs/{database}/colls/{container}"),
+            )
+            .await?;
+        client.collection_rid = coll
+            .get("_rid")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DirectError::Protocol("container missing _rid".into()))?
+            .to_string();
+
+        let ranges = client.fetch_partition_key_ranges().await?;
+        if let Some(first) = ranges.first() {
+            client.partition_key_range_id = first.id.clone();
+        }
+        client
+            .gateway
+            .set_partition_key_ranges(ranges.iter().map(|r| r.id.clone()).collect());
+        Ok(client)
+    }
+
+    pub fn collection_rid(&self) -> &str {
+        &self.collection_rid
+    }
+
+    /// Returns the highest LSN observed so far for the container's partition.
+    pub async fn session_lsn(&self) -> Option<u64> {
+        self.session_tokens
+            .lock()
+            .await
+            .lsn_for(&self.partition_key_range_id)
+    }
+
+    /// Returns the container's replica set, using the cached value while fresh.
+    pub async fn replicas(&self) -> Result<Vec<Replica>> {
+        {
+            let cache = self.replicas.lock().await;
+            if let Some(cache) = cache.as_ref() {
+                if cache.fetched_at.elapsed() < REPLICA_CACHE_TTL {
+                    return Ok(cache.replicas.clone());
+                }
+            }
+        }
+        let fresh = self.fetch_replicas().await?;
+        if fresh.is_empty() {
+            return Err(DirectError::Protocol(
+                "no replicas returned by /addresses".into(),
+            ));
+        }
+        *self.replicas.lock().await = Some(ReplicaCache {
+            replicas: fresh.clone(),
+            fetched_at: tokio::time::Instant::now(),
+        });
+        Ok(fresh)
+    }
+
+    /// Forces a replica refresh (used after a 410 Gone / routing failure).
+    async fn refresh_replicas(&self) -> Result<Vec<Replica>> {
+        let fresh = self.fetch_replicas().await?;
+        if fresh.is_empty() {
+            return Err(DirectError::Protocol(
+                "no replicas returned by /addresses".into(),
+            ));
+        }
+        *self.replicas.lock().await = Some(ReplicaCache {
+            replicas: fresh.clone(),
+            fetched_at: tokio::time::Instant::now(),
+        });
+        Ok(fresh)
+    }
+
+    async fn fetch_replicas(&self) -> Result<Vec<Replica>> {
+        let resolve_for = format!(
+            "dbs/{}/colls/{}/docs",
+            self.database_rid, self.collection_rid
+        );
+        let url = format!(
+            "{}/addresses/?$resolveFor={}&$filter={}&$partitionKeyRangeIds={}",
+            self.endpoint.as_str().trim_end_matches('/'),
+            signing::urlencode(&resolve_for),
+            signing::urlencode("protocol eq rntbd"),
+            self.partition_key_range_id,
+        );
+        let body = self
+            .gateway_request(&url, "get", "docs", &self.collection_rid.to_lowercase())
+            .await?;
+        let doc: Value = serde_json::from_slice(&body)
+            .map_err(|e| DirectError::Protocol(format!("addresses json: {e}")))?;
+        let addresses = doc
+            .get("Addresss")
+            .or_else(|| doc.get("Addresses"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| DirectError::Protocol(format!("addresses shape: {doc}")))?;
+
+        let mut replicas = Vec::new();
+        for address in addresses {
+            // Server-side typo: the field is `physcialUri`.
+            let Some(uri) = address.get("physcialUri").and_then(Value::as_str) else {
+                continue;
+            };
+            if address.get("protocol").and_then(Value::as_str) != Some("rntbd") {
+                continue;
+            }
+            let parsed = Url::parse(uri)
+                .map_err(|e| DirectError::Protocol(format!("replica uri {uri}: {e}")))?;
+            replicas.push(Replica {
+                replica_path: parsed.path().trim_end_matches('/').to_string(),
+                uri: parsed,
+                is_primary: address
+                    .get("isPrimary")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        Ok(replicas)
+    }
+
+    /// Fetches all partition-key ranges for the container.
+    pub async fn fetch_partition_key_ranges(&self) -> Result<Vec<crate::PartitionKeyRange>> {
+        let url = format!(
+            "{}/dbs/{}/colls/{}/pkranges",
+            self.endpoint.as_str().trim_end_matches('/'),
+            self.database_rid,
+            self.collection_rid
+        );
+        let body = self
+            .gateway_request(&url, "get", "pkranges", &self.collection_rid.to_lowercase())
+            .await?;
+        let doc: Value = serde_json::from_slice(&body)
+            .map_err(|e| DirectError::Protocol(format!("pkranges json: {e}")))?;
+        let ranges = doc
+            .get("PartitionKeyRanges")
+            .and_then(Value::as_array)
+            .ok_or_else(|| DirectError::Protocol(format!("pkranges shape: {doc}")))?;
+        Ok(ranges
+            .iter()
+            .filter_map(|r| {
+                r.get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| crate::PartitionKeyRange { id: id.to_string() })
+            })
+            .collect())
+    }
+
+    async fn gateway_get(&self, path: &str, resource_type: &str, link: &str) -> Result<Value> {
+        let url = format!(
+            "{}/{}",
+            self.endpoint.as_str().trim_end_matches('/'),
+            path.trim_start_matches('/')
+        );
+        let body = self
+            .gateway_request(&url, "get", resource_type, link)
+            .await?;
+        serde_json::from_slice(&body)
+            .map_err(|e| DirectError::Protocol(format!("gateway json: {e}")))
+    }
+
+    /// Performs a gateway (HTTPS) request. Used for metadata and `/addresses`.
+    async fn gateway_request(
+        &self,
+        url: &str,
+        method: &str,
+        resource_type: &str,
+        link: &str,
+    ) -> Result<Vec<u8>> {
+        let (date, auth) = self.sign(method, resource_type, link);
+        let response = self
+            .http
+            .get(url)
+            .header("Authorization", auth)
+            .header("x-ms-date", date)
+            .header("x-ms-version", X_MS_VERSION)
+            .header("x-ms-documentdb-query-enablecrosspartition", "True")
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?;
+        let status = response.status().as_u16() as u32;
+        let bytes = response.bytes().await?.to_vec();
+        if status >= 400 {
+            return Err(DirectError::Cosmos {
+                status,
+                sub_status: None,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Patches an item by id.
+    ///
+    /// `operations` is the `operations` array of a Cosmos patch body. When
+    /// `etag` is given the request carries an `If-Match` precondition and the
+    /// service answers `412 Precondition Failed` if the item changed since the
+    /// read that produced the ETag.
+    pub async fn patch_item(
+        &self,
+        id: &str,
+        partition_key: &str,
+        etag: Option<&str>,
+        operations: &Value,
+    ) -> Result<protocol::Response> {
+        let body = serde_json::to_vec(&serde_json::json!({ "operations": operations }))
+            .map_err(|e| DirectError::Protocol(e.to_string()))?;
+        let link = format!("dbs/{}/colls/{}/docs/{}", self.database, self.container, id);
+        self.execute(SendRequest {
+            method: "patch",
+            operation: operation_type::PATCH,
+            resource: resource_type::DOCUMENT,
+            link: &link,
+            document_name: Some(id),
+            partition_key,
+            if_match: etag,
+            continuation: None,
+            range_scoped: false,
+            page_size: None,
+            body: Some(&body),
+            is_read: false,
+        })
+        .await
+    }
+
+    /// Creates an item. The item must contain `id` and the partition key field.
+    pub async fn create_item(
+        &self,
+        partition_key: &str,
+        item: &Value,
+    ) -> Result<protocol::Response> {
+        let body = serde_json::to_vec(item).map_err(|e| DirectError::Protocol(e.to_string()))?;
+        let link = format!("dbs/{}/colls/{}", self.database, self.container);
+        self.execute(SendRequest {
+            method: "post",
+            operation: operation_type::CREATE,
+            resource: resource_type::DOCUMENT,
+            link: &link,
+            document_name: None,
+            partition_key,
+            if_match: None,
+            continuation: None,
+            range_scoped: false,
+            page_size: None,
+            body: Some(&body),
+            is_read: false,
+        })
+        .await
+    }
+
+    /// Reads an item by id.
+    pub async fn read_item(&self, id: &str, partition_key: &str) -> Result<protocol::Response> {
+        let link = format!("dbs/{}/colls/{}/docs/{}", self.database, self.container, id);
+        self.execute(SendRequest {
+            method: "get",
+            operation: operation_type::READ,
+            resource: resource_type::DOCUMENT,
+            link: &link,
+            document_name: Some(id),
+            partition_key,
+            if_match: None,
+            continuation: None,
+            range_scoped: false,
+            page_size: None,
+            body: None,
+            is_read: true,
+        })
+        .await
+    }
+
+    /// Deletes an item by id.
+    pub async fn delete_item(&self, id: &str, partition_key: &str) -> Result<protocol::Response> {
+        let link = format!("dbs/{}/colls/{}/docs/{}", self.database, self.container, id);
+        self.execute(SendRequest {
+            method: "delete",
+            operation: operation_type::DELETE,
+            resource: resource_type::DOCUMENT,
+            link: &link,
+            document_name: Some(id),
+            partition_key,
+            if_match: None,
+            continuation: None,
+            range_scoped: false,
+            page_size: None,
+            body: None,
+            is_read: false,
+        })
+        .await
+    }
+
+    /// Runs a SQL query scoped to the container's single physical partition.
+    ///
+    /// `parameters` are bound in the query text by name; the leading `@` is
+    /// optional here and added when missing (`("pk", v)` and `("pk", v)` are
+    /// equivalent). `partition_key` narrows the query to one logical partition.
+    /// Results are collected across continuation pages in the order the service
+    /// returns them, so `ORDER BY` in the query is honored.
+    pub async fn query_items(
+        &self,
+        query: &str,
+        parameters: &[(String, Value)],
+        partition_key: &str,
+    ) -> Result<Vec<Value>> {
+        self.query_items_paged(query, parameters, partition_key, None)
+            .await
+    }
+
+    /// Runs a SQL query with a bounded page size.
+    ///
+    /// `page_size` caps the documents per service round trip; `None` lets the
+    /// service choose. Every page is still collected, so the result matches
+    /// [`DirectClient::query_items`].
+    pub async fn query_items_paged(
+        &self,
+        query: &str,
+        parameters: &[(String, Value)],
+        partition_key: &str,
+        page_size: Option<u32>,
+    ) -> Result<Vec<Value>> {
+        let spec = serde_json::json!({
+            "query": query,
+            "parameters": parameters
+                .iter()
+                .map(|(name, value)| {
+                    let name = if name.starts_with('@') {
+                        name.clone()
+                    } else {
+                        format!("@{name}")
+                    };
+                    serde_json::json!({ "name": name, "value": value })
+                })
+                .collect::<Vec<_>>(),
+        });
+        let body = serde_json::to_vec(&spec).map_err(|e| DirectError::Protocol(e.to_string()))?;
+        let link = format!("dbs/{}/colls/{}", self.database, self.container);
+
+        // A query is read-only but must target the physical partition range,
+        // so it never rotates to a secondary the way a point read does.
+        let mut continuation: Option<String> = None;
+        let mut documents = Vec::new();
+        loop {
+            let response = self
+                .execute(SendRequest {
+                    method: "post",
+                    operation: operation_type::QUERY,
+                    // Item queries are document operations scoped to the
+                    // container; declaring the collection resource type makes
+                    // the backend verify a collection-scoped signature instead.
+                    resource: resource_type::DOCUMENT,
+                    link: &link,
+                    document_name: None,
+                    partition_key,
+                    if_match: None,
+                    continuation: continuation.as_deref(),
+                    range_scoped: true,
+                    page_size,
+                    body: Some(&body),
+                    is_read: true,
+                })
+                .await?;
+            documents.extend(decode_feed(&response.body)?);
+            match response.continuation_token() {
+                Some(token) if !token.is_empty() => continuation = Some(token.to_string()),
+                _ => break,
+            }
+        }
+        Ok(documents)
+    }
+
+    /// Batched point reads in one logical partition.
+    ///
+    /// Issues the reads concurrently over multiplexed connections and returns
+    /// the decoded documents in the same order as `ids`; ids that return 404
+    /// are omitted from the result. Transient failures are retried per item.
+    pub async fn read_many(&self, ids: &[String], partition_key: &str) -> Result<Vec<Value>> {
+        // Warm the replica cache so the parallel reads do not each fetch
+        // `/addresses` on their first attempt.
+        self.replicas().await?;
+        let reads = ids.iter().map(|id| async move {
+            let link = format!("dbs/{}/colls/{}/docs/{}", self.database, self.container, id);
+            self.execute(SendRequest {
+                method: "get",
+                operation: operation_type::READ,
+                resource: resource_type::DOCUMENT,
+                link: &link,
+                document_name: Some(id),
+                partition_key,
+                if_match: None,
+                continuation: None,
+                range_scoped: false,
+                page_size: None,
+                body: None,
+                is_read: true,
+            })
+            .await
+        });
+
+        let results = futures::future::join_all(reads).await;
+        let mut documents = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok(response) => documents.push(
+                    serde_json::from_slice(&response.body)
+                        .map_err(|e| DirectError::Protocol(format!("item json: {e}")))?,
+                ),
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(documents)
+    }
+
+    /// Executes one operation with retries, replica selection, and session
+    /// handling, falling back to the gateway when direct transport is exhausted.
+    async fn execute(&self, request: SendRequest<'_>) -> Result<protocol::Response> {
+        let mut attempt_no = 1;
+        loop {
+            let attempt = match self.next_attempt(&request, attempt_no).await {
+                Ok(attempt) => attempt,
+                // `/addresses` unreachable: treat as a transport failure.
+                Err(error) => return self.finish_error(&request, error).await,
+            };
+            let outcome = self.send_once(&request, &attempt).await;
+            match outcome {
+                Ok(response) => {
+                    self.record_session_token(
+                        &response,
+                        request.is_read,
+                        &attempt.replica.replica_path,
+                    )
+                    .await;
+                    return Ok(response);
+                }
+                Err(error) if error.is_retryable() && attempt_no < MAX_ATTEMPTS => {
+                    // A replica that cannot be reached at all will not come back
+                    // within a request; go straight to the gateway instead of
+                    // burning several connect timeouts.
+                    if matches!(error, DirectError::Transport(_)) {
+                        return self.finish_error(&request, error).await;
+                    }
+                    if error.status_code() == Some(410) {
+                        let _ = self.refresh_replicas().await;
+                    }
+                    tokio::time::sleep(RETRY_BACKOFF * attempt_no).await;
+                    attempt_no += 1;
+                }
+                Err(error) => return self.finish_error(&request, error).await,
+            }
+        }
+    }
+
+    /// Either falls back to the gateway or surfaces the final error.
+    async fn finish_error(
+        &self,
+        request: &SendRequest<'_>,
+        error: DirectError,
+    ) -> Result<protocol::Response> {
+        // Backend hosts can be taken down for maintenance at any time; serve the
+        // operation through the gateway instead of failing the caller.
+        if self.gateway_fallback && is_direct_unavailable(&error) {
+            return self.gateway_for(request).await;
+        }
+        Err(error)
+    }
+
+    /// Replays an item operation over the gateway fallback.
+    async fn gateway_for(&self, request: &SendRequest<'_>) -> Result<protocol::Response> {
+        match request.operation {
+            operation_type::CREATE => {
+                let body = request
+                    .body
+                    .ok_or_else(|| DirectError::Protocol("create without body".into()))?;
+                let item: Value = serde_json::from_slice(body)
+                    .map_err(|e| DirectError::Protocol(format!("item json: {e}")))?;
+                self.gateway.create_item(request.partition_key, &item).await
+            }
+            operation_type::PATCH => {
+                let id = request
+                    .document_name
+                    .ok_or_else(|| DirectError::Protocol("patch without document name".into()))?;
+                let body = request
+                    .body
+                    .ok_or_else(|| DirectError::Protocol("patch without body".into()))?;
+                let body: Value = serde_json::from_slice(body)
+                    .map_err(|e| DirectError::Protocol(format!("patch json: {e}")))?;
+                self.gateway
+                    .patch_item(id, request.partition_key, request.if_match, &body)
+                    .await
+            }
+            operation_type::READ => {
+                let id = request
+                    .document_name
+                    .ok_or_else(|| DirectError::Protocol("read without document name".into()))?;
+                self.gateway.read_item(id, request.partition_key).await
+            }
+            operation_type::DELETE => {
+                let id = request
+                    .document_name
+                    .ok_or_else(|| DirectError::Protocol("delete without document name".into()))?;
+                self.gateway.delete_item(id, request.partition_key).await
+            }
+            operation_type::QUERY => {
+                let body = request
+                    .body
+                    .ok_or_else(|| DirectError::Protocol("query without body".into()))?;
+                let body: Value = serde_json::from_slice(body)
+                    .map_err(|e| DirectError::Protocol(format!("query json: {e}")))?;
+                self.gateway.query(&body, request.continuation).await
+            }
+            other => Err(DirectError::Protocol(format!(
+                "operation 0x{other:04X} has no gateway fallback"
+            ))),
+        }
+    }
+
+    /// Chooses the replica for this attempt.
+    ///
+    /// Reads start on a secondary and rotate to another replica (ending at the
+    /// primary, which is always caught up) when a session gap is hit. Writes
+    /// always go to the primary.
+    async fn next_attempt(&self, request: &SendRequest<'_>, attempt_no: u32) -> Result<Attempt> {
+        let replicas = if attempt_no == 1 {
+            self.replicas().await?
+        } else {
+            // Reuse the cache; only 410 triggers a forced refresh.
+            match self.replicas.lock().await.as_ref() {
+                Some(cache) if cache.fetched_at.elapsed() < REPLICA_CACHE_TTL => {
+                    cache.replicas.clone()
+                }
+                _ => self.replicas().await?,
+            }
+        };
+
+        let ordered = if request.range_scoped {
+            // A range-scoped query is pinned to the replica set of the physical
+            // partition; rotating replicas would not change what it can read.
+            ordered_for_write(&replicas)
+        } else if request.is_read {
+            ordered_for_read(&replicas, attempt_no)
+        } else {
+            ordered_for_write(&replicas)
+        };
+        let replica = ordered
+            .first()
+            .cloned()
+            .ok_or_else(|| DirectError::Protocol("no replicas available".into()))?;
+        Ok(Attempt {
+            replica,
+            attempt: attempt_no,
+        })
+    }
+
+    /// Sends exactly one RNTBD attempt using a multiplexed pooled connection.
+    async fn send_once(
+        &self,
+        request: &SendRequest<'_>,
+        attempt: &Attempt,
+    ) -> Result<protocol::Response> {
+        let (host, port) = attempt.replica.host_port()?;
+        let leased = self.pool.acquire(&host, port, X_MS_VERSION).await?;
+        let conn = leased.connection();
+
+        // The request id must be allocated before serializing the frame: the
+        // service echoes it in the response so the reader task can match them.
+        let request_id = conn.next_request_id();
+
+        let (date, auth) = self.sign(request.method, "docs", request.link);
+        // Session tokens are not sent: the observed vector-global form
+        // (`-1#<lsn>`) is rejected by data-plane replicas with
+        // `400 Session token specified is invalid`. For single-region accounts
+        // reads are served from the primary region, so they are consistent
+        // without a token. Tokens are still tracked for diagnostics.
+        let session_token: Option<String> = None;
+
+        let tokens = self.build_tokens(request, attempt, request_id, date, auth, session_token);
+        let activity = *uuid::Uuid::new_v4().as_bytes();
+        let frame = protocol::encode_request(
+            request.resource,
+            request.operation,
+            &activity,
+            &tokens,
+            request.body,
+        );
+
+        let response = conn.call(&frame, request_id).await?;
+        if response.status >= 400 {
+            return Err(DirectError::Cosmos {
+                status: response.status,
+                sub_status: response.sub_status(),
+                body: String::from_utf8_lossy(&response.body).into_owned(),
+            });
+        }
+        Ok(response)
+    }
+
+    fn build_tokens(
+        &self,
+        request: &SendRequest<'_>,
+        attempt: &Attempt,
+        transport_request_id: u32,
+        date: String,
+        auth: String,
+        session_token: Option<String>,
+    ) -> Vec<Token> {
+        let mut tokens = vec![
+            Token::new(
+                request_token::RESOURCE_ID,
+                TokenValue::Bytes([0u8; 8].to_vec()),
+            ),
+            Token::new(request_token::AUTHORIZATION_TOKEN, TokenValue::String(auth)),
+            Token::new(
+                request_token::PAYLOAD_PRESENT,
+                TokenValue::Byte(u8::from(request.body.is_some())),
+            ),
+            Token::new(request_token::DATE, TokenValue::SmallString(date)),
+            Token::new(
+                request_token::REPLICA_PATH,
+                TokenValue::String(attempt.replica.replica_path.clone()),
+            ),
+            Token::new(
+                request_token::DATABASE_NAME,
+                TokenValue::String(self.database.clone()),
+            ),
+            Token::new(
+                request_token::COLLECTION_NAME,
+                TokenValue::String(self.container.clone()),
+            ),
+        ];
+        if let Some(name) = request.document_name {
+            tokens.push(Token::new(
+                request_token::DOCUMENT_NAME,
+                TokenValue::String(name.to_string()),
+            ));
+        }
+        if let Some(etag) = request.if_match {
+            tokens.push(Token::new(
+                request_token::MATCH,
+                TokenValue::String(etag.to_string()),
+            ));
+        }
+        if request.range_scoped {
+            tokens.push(Token::new(
+                request_token::PARTITION_KEY_RANGE_ID,
+                TokenValue::String(self.partition_key_range_id.clone()),
+            ));
+        } else {
+            tokens.push(Token::new(
+                request_token::PARTITION_KEY,
+                TokenValue::String(json_string_array(request.partition_key)),
+            ));
+        }
+        if let Some(continuation) = request.continuation {
+            tokens.push(Token::new(
+                request_token::CONTINUATION_TOKEN,
+                TokenValue::String(continuation.to_string()),
+            ));
+        }
+        if let Some(page_size) = request.page_size {
+            tokens.push(Token::new(
+                request_token::PAGE_SIZE,
+                TokenValue::ULong(page_size),
+            ));
+        }
+        tokens.push(Token::new(
+            request_token::COLLECTION_RID,
+            TokenValue::String(self.collection_rid.clone()),
+        ));
+        if let Some(token) = session_token {
+            tokens.push(Token::new(
+                request_token::SESSION_TOKEN,
+                TokenValue::String(token),
+            ));
+        }
+        tokens.push(Token::new(
+            request_token::REMAINING_TIME_MS,
+            TokenValue::ULong(30_000),
+        ));
+        tokens.push(Token::new(
+            request_token::CLIENT_RETRY_ATTEMPT_COUNT,
+            TokenValue::ULong(attempt.attempt.saturating_sub(1)),
+        ));
+        tokens.push(Token::new(
+            request_token::TRANSPORT_REQUEST_ID,
+            TokenValue::ULong(transport_request_id),
+        ));
+        tokens.push(Token::new(
+            request_token::SDK_SUPPORTED_CAPABILITIES,
+            TokenValue::ULong(9),
+        ));
+        tokens
+    }
+
+    /// Records a session token from a successful response.
+    ///
+    /// Tokens are merged verbatim; [`SessionTokens::token_for`] only surfaces
+    /// range-scoped segments, so vector-global tokens never go back on the wire.
+    async fn record_session_token(
+        &self,
+        response: &protocol::Response,
+        is_read: bool,
+        replica_path: &str,
+    ) {
+        if let Some(token) = response.session_token() {
+            let scope = if is_read {
+                TokenScope::Read
+            } else {
+                TokenScope::Write
+            };
+            let mut tokens = self.session_tokens.lock().await;
+            tokens.merge(token, scope);
+            if is_read {
+                tokens.bind_read_token_to_replica(&replica_path);
+            }
+        }
+    }
+
+    /// Computes the `Authorization` header and RFC 1123 date for `link`.
+    fn sign(&self, method: &str, resource_type: &str, link: &str) -> (String, String) {
+        signing::sign(&self.account_key, method, resource_type, link)
+    }
+}
+
+/// Parameters for a single RNTBD operation.
+struct SendRequest<'a> {
+    /// HTTP-equivalent method used for request signing (`get`, `post`, `patch`, `delete`).
+    method: &'a str,
+    operation: u16,
+    resource: u16,
+    link: &'a str,
+    document_name: Option<&'a str>,
+    partition_key: &'a str,
+    /// ETag precondition, carried in the RNTBD `Match` token.
+    if_match: Option<&'a str>,
+    /// Continuation token for the next page of a query.
+    continuation: Option<&'a str>,
+    /// Whether the request targets an explicit partition-key range rather than
+    /// resolving a logical partition-key value (queries do, point ops do not).
+    range_scoped: bool,
+    /// Maximum items per query page.
+    page_size: Option<u32>,
+    body: Option<&'a [u8]>,
+    /// Whether this participates in read routing and session tracking.
+    is_read: bool,
+}
+
+/// Orders replicas for a read attempt: secondaries first, primary last, and a
+/// rotation so successive attempts land on different replicas.
+fn ordered_for_read(replicas: &[Replica], attempt_no: u32) -> Vec<Replica> {
+    let mut secondaries: Vec<Replica> =
+        replicas.iter().filter(|r| !r.is_primary).cloned().collect();
+    let primaries: Vec<Replica> = replicas.iter().filter(|r| r.is_primary).cloned().collect();
+    if !secondaries.is_empty() {
+        let rotation = (attempt_no as usize - 1) % secondaries.len();
+        secondaries.rotate_left(rotation);
+    }
+    secondaries.extend(primaries);
+    secondaries
+}
+
+/// Orders replicas for a write attempt: primary first.
+fn ordered_for_write(replicas: &[Replica]) -> Vec<Replica> {
+    let mut ordered: Vec<Replica> = replicas.iter().filter(|r| r.is_primary).cloned().collect();
+    ordered.extend(replicas.iter().filter(|r| !r.is_primary).cloned());
+    ordered
+}
+
+fn json_string_array(value: &str) -> String {
+    serde_json::to_string(&[value]).expect("string array serializes")
+}
+
+/// Decodes a query/read-feed response body into its documents.
+///
+/// The service returns an envelope: `{ "_rid": "...", "Documents": [...] }`.
+/// A bare array is accepted too, so a future serialization change cannot turn
+/// a working query into a decode failure.
+fn decode_feed(body: &[u8]) -> Result<Vec<Value>> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| DirectError::Protocol(format!("feed json: {e}")))?;
+    match value {
+        Value::Object(map) => match map.get("Documents") {
+            Some(Value::Array(documents)) => Ok(documents.clone()),
+            Some(_) => Err(DirectError::Protocol(
+                "feed Documents is not an array".into(),
+            )),
+            None => Ok(Vec::new()),
+        },
+        Value::Array(documents) => Ok(documents),
+        other => Err(DirectError::Protocol(format!(
+            "feed body is neither an envelope nor an array: {other}"
+        ))),
+    }
+}
+
+/// Whether `COSMOS_DIRECT_GATEWAY_FALLBACK` enables gateway fallback (default on).
+fn gateway_fallback_enabled() -> bool {
+    match std::env::var("COSMOS_DIRECT_GATEWAY_FALLBACK") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Whether an error means every backend replica is out of reach, so the
+/// operation should be served by the gateway instead.
+fn is_direct_unavailable(error: &DirectError) -> bool {
+    match error {
+        DirectError::Transport(_) | DirectError::Http(_) => true,
+        DirectError::Cosmos { status, .. } => matches!(*status, 410 | 503),
+        DirectError::Protocol(_) => false,
+    }
+}

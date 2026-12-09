@@ -24,6 +24,7 @@ members = [
   "sdk/cosmos/cosspec",
   "sdk/cosmos/cosspec_macros",
   "sdk/cosmos/azure_data_cosmos_test",
+  "sdk/cosmos/cosmos_direct",
   "sdk/identity/azure_identity",
   "sdk/eventhubs/azure_messaging_eventhubs",
   "sdk/eventhubs/azure_messaging_eventhubs_checkpointstore_blob",

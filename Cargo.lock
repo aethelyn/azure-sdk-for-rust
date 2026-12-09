@@ -1630,6 +1630,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "cosmos_direct"
+version = "0.1.0"
+dependencies = [
+ "azure_core 1.1.0",
+ "base64",
+ "futures",
+ "hmac",
+ "reqwest",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cosspec"
 version = "0.0.0"
 dependencies = [
@@ -3833,6 +3854,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-native-tls",
