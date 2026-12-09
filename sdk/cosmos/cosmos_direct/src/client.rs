@@ -351,6 +351,7 @@ impl DirectClient {
             continuation: None,
             range_scoped: false,
             page_size: None,
+            batch: false,
             body: Some(&body),
             is_read: false,
         })
@@ -376,6 +377,7 @@ impl DirectClient {
             continuation: None,
             range_scoped: false,
             page_size: None,
+            batch: false,
             body: Some(&body),
             is_read: false,
         })
@@ -396,6 +398,7 @@ impl DirectClient {
             continuation: None,
             range_scoped: false,
             page_size: None,
+            batch: false,
             body: None,
             is_read: true,
         })
@@ -416,10 +419,59 @@ impl DirectClient {
             continuation: None,
             range_scoped: false,
             page_size: None,
+            batch: false,
             body: None,
             is_read: false,
         })
         .await
+    }
+
+    /// Executes a transactional batch against one logical partition.
+    ///
+    /// `operations` are batch operations in REST JSON form:
+    ///
+    /// ```json
+    /// { "operationType": "Create", "id": "doc-id", "resourceBody": { ... } }
+    /// { "operationType": "Replace", "id": "doc-id", "ifMatch": "\"etag\"", "resourceBody": { ... } }
+    /// { "operationType": "Upsert", "id": "doc-id", "resourceBody": { ... } }
+    /// { "operationType": "Delete", "id": "doc-id" }
+    /// ```
+    ///
+    /// The service takes a bare JSON array as the body and answers with a bare
+    /// array of per-operation results (`statusCode`, `eTag`, `resourceBody`,
+    /// `requestCharge`). Batches are atomic and ordered, matching the SDK
+    /// default. A failed operation surfaces as a `Cosmos` error carrying the
+    /// response body, so callers can inspect per-operation statuses.
+    pub async fn execute_batch(
+        &self,
+        partition_key: &str,
+        operations: &[Value],
+    ) -> Result<Vec<BatchOperationResult>> {
+        if operations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body =
+            serde_json::to_vec(operations).map_err(|e| DirectError::Protocol(e.to_string()))?;
+        let link = format!("dbs/{}/colls/{}", self.database, self.container);
+        let response = self
+            .execute(SendRequest {
+                method: "post",
+                operation: operation_type::BATCH,
+                // Item batches are document operations scoped to the container.
+                resource: resource_type::DOCUMENT,
+                link: &link,
+                document_name: None,
+                partition_key,
+                if_match: None,
+                continuation: None,
+                range_scoped: false,
+                page_size: None,
+                batch: true,
+                body: Some(&body),
+                is_read: false,
+            })
+            .await?;
+        decode_batch(&response.body)
     }
 
     /// Runs a SQL query scoped to the container's single physical partition.
@@ -492,6 +544,7 @@ impl DirectClient {
                     // single-partition container is every logical partition.
                     range_scoped: false,
                     page_size,
+                    batch: false,
                     body: Some(&body),
                     is_read: true,
                 })
@@ -636,6 +689,12 @@ impl DirectClient {
                 let body: Value = serde_json::from_slice(body)
                     .map_err(|e| DirectError::Protocol(format!("query json: {e}")))?;
                 self.gateway.query(&body, request.continuation).await
+            }
+            operation_type::BATCH => {
+                let body = request
+                    .body
+                    .ok_or_else(|| DirectError::Protocol("batch without body".into()))?;
+                self.gateway.batch(request.partition_key, body).await
             }
             other => Err(DirectError::Protocol(format!(
                 "operation 0x{other:04X} has no gateway fallback"
@@ -791,6 +850,17 @@ impl DirectClient {
                 TokenValue::ULong(page_size),
             ));
         }
+        if request.batch {
+            // Atomic + ordered matches the SDK's transactional batch defaults.
+            tokens.push(Token::new(
+                request_token::IS_BATCH_ATOMIC,
+                TokenValue::Byte(1),
+            ));
+            tokens.push(Token::new(
+                request_token::IS_BATCH_ORDERED,
+                TokenValue::Byte(1),
+            ));
+        }
         tokens.push(Token::new(
             request_token::COLLECTION_RID,
             TokenValue::String(self.collection_rid.clone()),
@@ -868,6 +938,8 @@ struct SendRequest<'a> {
     range_scoped: bool,
     /// Maximum items per query page.
     page_size: Option<u32>,
+    /// Whether this is a transactional batch: atomic and ordered by default.
+    batch: bool,
     body: Option<&'a [u8]>,
     /// Whether this participates in read routing and session tracking.
     is_read: bool,
@@ -927,6 +999,61 @@ fn decode_feed(body: &[u8]) -> Result<Vec<Value>> {
             "feed body is neither an envelope nor an array: {other}"
         ))),
     }
+}
+
+/// One operation's outcome inside a transactional batch response.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchOperationResult {
+    pub status_code: u32,
+    pub sub_status_code: Option<u32>,
+    /// ETag of the written document, when the operation produced one.
+    pub etag: Option<String>,
+    /// Document body, when the service returned one.
+    pub body: Option<Value>,
+    /// Charge attributed to this operation, when reported.
+    pub request_charge: Option<f64>,
+    /// Backoff hint on a throttled operation.
+    pub retry_after_ms: Option<u32>,
+}
+
+impl BatchOperationResult {
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status_code)
+    }
+}
+
+/// Decodes a batch response body: a bare array of per-operation results.
+fn decode_batch(body: &[u8]) -> Result<Vec<BatchOperationResult>> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let entries: Vec<Value> = serde_json::from_slice(body)
+        .map_err(|e| DirectError::Protocol(format!("batch json: {e}")))?;
+    entries
+        .into_iter()
+        .map(|entry| {
+            let status_code = entry
+                .get("statusCode")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    DirectError::Protocol(format!("batch result missing status: {entry}"))
+                })?;
+            Ok(BatchOperationResult {
+                status_code: status_code as u32,
+                sub_status_code: entry
+                    .get("subStatusCode")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as u32),
+                etag: entry.get("eTag").and_then(Value::as_str).map(str::to_owned),
+                body: entry.get("resourceBody").cloned(),
+                request_charge: entry.get("requestCharge").and_then(Value::as_f64),
+                retry_after_ms: entry
+                    .get("retryAfterMilliseconds")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as u32),
+            })
+        })
+        .collect()
 }
 
 /// Whether `COSMOS_DIRECT_GATEWAY_FALLBACK` enables gateway fallback (default on).

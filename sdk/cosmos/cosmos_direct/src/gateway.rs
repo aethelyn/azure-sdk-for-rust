@@ -102,6 +102,31 @@ impl GatewayFallback {
         .await
     }
 
+    /// Runs a transactional batch through the gateway.
+    ///
+    /// `body` is the already-serialized bare operation array. Batch semantics
+    /// (atomic, ordered) are declared with headers, as in the SDK.
+    pub async fn batch(&self, partition_key: &str, body: &[u8]) -> Result<protocol::Response> {
+        let link = format!("dbs/{}/colls/{}", self.database, self.container);
+        let headers: Vec<(&str, String)> = vec![
+            ("x-ms-cosmos-is-batch-request", "True".to_string()),
+            ("x-ms-cosmos-batch-atomic", "True".to_string()),
+            ("x-ms-cosmos-batch-ordered", "True".to_string()),
+        ];
+        self.request(GatewayRequest {
+            method: reqwest::Method::POST,
+            link: &link,
+            resource_type: "docs",
+            url_path: &format!("{link}/docs"),
+            partition_key: Some(partition_key),
+            if_match: None,
+            extra_headers: &headers,
+            content_type: Some("application/json"),
+            body: Some(body.to_vec()),
+        })
+        .await
+    }
+
     /// Creates an item through the gateway.
     pub async fn create_item(
         &self,

@@ -164,6 +164,9 @@ pub mod request_token {
     pub const REMAINING_TIME_MS: u16 = 0x0049;
     pub const CLIENT_RETRY_ATTEMPT_COUNT: u16 = 0x004A;
     pub const TRANSPORT_REQUEST_ID: u16 = 0x004D;
+    pub const IS_BATCH_ATOMIC: u16 = 0x0073;
+    pub const SHOULD_BATCH_CONTINUE_ON_ERROR: u16 = 0x0074;
+    pub const IS_BATCH_ORDERED: u16 = 0x0075;
     pub const EFFECTIVE_PARTITION_KEY: u16 = 0x005A;
     pub const SDK_SUPPORTED_CAPABILITIES: u16 = 0x00A2;
 }
