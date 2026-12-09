@@ -38,7 +38,7 @@ pub mod session;
 pub(crate) mod signing;
 pub mod transport;
 
-pub use client::{BatchOperationResult, DirectClient, Replica};
+pub use client::{BatchOperationResult, DirectClient, QueryOutcome, Replica};
 pub use error::{DirectError, Result};
 
 /// A single partition-key range resolved from `/pkranges`.

@@ -127,6 +127,32 @@ impl GatewayFallback {
         .await
     }
 
+    /// Upserts an item through the gateway.
+    ///
+    /// Upsert is a create sent with `x-ms-documentdb-is-upsert`, signed against
+    /// the same parent link as a create.
+    pub async fn upsert_item(
+        &self,
+        partition_key: &str,
+        item: &Value,
+    ) -> Result<protocol::Response> {
+        let body = serde_json::to_vec(item).map_err(|e| DirectError::Protocol(e.to_string()))?;
+        let link = format!("dbs/{}/colls/{}", self.database, self.container);
+        let headers: Vec<(&str, String)> = vec![("x-ms-documentdb-is-upsert", "true".to_string())];
+        self.request(GatewayRequest {
+            method: reqwest::Method::POST,
+            link: &link,
+            resource_type: "docs",
+            url_path: &format!("{link}/docs"),
+            partition_key: Some(partition_key),
+            if_match: None,
+            extra_headers: &headers,
+            content_type: None,
+            body: Some(body),
+        })
+        .await
+    }
+
     /// Creates an item through the gateway.
     pub async fn create_item(
         &self,

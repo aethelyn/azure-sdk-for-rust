@@ -61,6 +61,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client.session_lsn().await
     );
 
+    // UPSERT replaces the item just created.
+    let upserted = client
+        .upsert_item(
+            pk,
+            &json!({ "id": id, "pk": pk, "kind": "direct_probe", "v": 10 }),
+        )
+        .await?;
+    println!(
+        "UPSERT status={} charge={:?}",
+        upserted.status,
+        upserted.request_charge()
+    );
+
     // GET (read -> secondary, carries the session token from the write)
     let started = Instant::now();
     let read = client.read_item(&id, pk).await?;

@@ -384,6 +384,33 @@ impl DirectClient {
         .await
     }
 
+    /// Creates or replaces an item. The item must contain `id` and the
+    /// partition key field; an existing document with the same id is replaced.
+    pub async fn upsert_item(
+        &self,
+        partition_key: &str,
+        item: &Value,
+    ) -> Result<protocol::Response> {
+        let body = serde_json::to_vec(item).map_err(|e| DirectError::Protocol(e.to_string()))?;
+        let link = format!("dbs/{}/colls/{}", self.database, self.container);
+        self.execute(SendRequest {
+            method: "post",
+            operation: operation_type::UPSERT,
+            resource: resource_type::DOCUMENT,
+            link: &link,
+            document_name: None,
+            partition_key,
+            if_match: None,
+            continuation: None,
+            range_scoped: false,
+            page_size: None,
+            batch: false,
+            body: Some(&body),
+            is_read: false,
+        })
+        .await
+    }
+
     /// Reads an item by id.
     pub async fn read_item(&self, id: &str, partition_key: &str) -> Result<protocol::Response> {
         let link = format!("dbs/{}/colls/{}/docs/{}", self.database, self.container, id);
@@ -491,6 +518,65 @@ impl DirectClient {
             .await
     }
 
+    /// Runs a SQL query and tags the result with transport metadata.
+    ///
+    /// `spec` is a full query document (`{"query": ..., "parameters": [...]}`),
+    /// so a query built with the SDK can be forwarded without re-encoding.
+    pub async fn query_json(
+        &self,
+        spec: &Value,
+        partition_key: &str,
+        page_size: Option<u32>,
+    ) -> Result<QueryOutcome> {
+        let body = serde_json::to_vec(spec).map_err(|e| DirectError::Protocol(e.to_string()))?;
+        let link = format!("dbs/{}/colls/{}", self.database, self.container);
+
+        // A query is read-only, but it must stay on the physical partition's
+        // replica set, so it never rotates to a secondary the way a read does.
+        let mut continuation: Option<String> = None;
+        let mut documents = Vec::new();
+        let mut charge = 0.0;
+        let mut requests = 0usize;
+        loop {
+            let response = self
+                .execute(SendRequest {
+                    method: "post",
+                    operation: operation_type::QUERY,
+                    // Item queries are document operations scoped to the
+                    // container; a collection resource type would make the
+                    // backend verify a collection-scoped signature instead.
+                    resource: resource_type::DOCUMENT,
+                    link: &link,
+                    document_name: None,
+                    partition_key,
+                    if_match: None,
+                    continuation: continuation.as_deref(),
+                    // Scope by the logical partition-key value so the service
+                    // returns only rows from this partition. A range id would
+                    // select the whole physical partition, which on a
+                    // single-partition container is every logical partition.
+                    range_scoped: false,
+                    page_size,
+                    batch: false,
+                    body: Some(&body),
+                    is_read: true,
+                })
+                .await?;
+            requests += 1;
+            charge += response.request_charge().unwrap_or(0.0);
+            documents.extend(decode_feed(&response.body)?);
+            match response.continuation_token() {
+                Some(token) if !token.is_empty() => continuation = Some(token.to_string()),
+                _ => break,
+            }
+        }
+        Ok(QueryOutcome {
+            documents,
+            request_charge: charge,
+            requests,
+        })
+    }
+
     /// Runs a SQL query with a bounded page size.
     ///
     /// `page_size` caps the documents per service round trip; `None` lets the
@@ -503,59 +589,11 @@ impl DirectClient {
         partition_key: &str,
         page_size: Option<u32>,
     ) -> Result<Vec<Value>> {
-        let spec = serde_json::json!({
-            "query": query,
-            "parameters": parameters
-                .iter()
-                .map(|(name, value)| {
-                    let name = if name.starts_with('@') {
-                        name.clone()
-                    } else {
-                        format!("@{name}")
-                    };
-                    serde_json::json!({ "name": name, "value": value })
-                })
-                .collect::<Vec<_>>(),
-        });
-        let body = serde_json::to_vec(&spec).map_err(|e| DirectError::Protocol(e.to_string()))?;
-        let link = format!("dbs/{}/colls/{}", self.database, self.container);
-
-        // A query is read-only but must target the physical partition range,
-        // so it never rotates to a secondary the way a point read does.
-        let mut continuation: Option<String> = None;
-        let mut documents = Vec::new();
-        loop {
-            let response = self
-                .execute(SendRequest {
-                    method: "post",
-                    operation: operation_type::QUERY,
-                    // Item queries are document operations scoped to the
-                    // container; declaring the collection resource type makes
-                    // the backend verify a collection-scoped signature instead.
-                    resource: resource_type::DOCUMENT,
-                    link: &link,
-                    document_name: None,
-                    partition_key,
-                    if_match: None,
-                    continuation: continuation.as_deref(),
-                    // Scope by the logical partition-key value so the service
-                    // returns only rows from this partition. A range id would
-                    // instead select the whole physical partition, which on a
-                    // single-partition container is every logical partition.
-                    range_scoped: false,
-                    page_size,
-                    batch: false,
-                    body: Some(&body),
-                    is_read: true,
-                })
-                .await?;
-            documents.extend(decode_feed(&response.body)?);
-            match response.continuation_token() {
-                Some(token) if !token.is_empty() => continuation = Some(token.to_string()),
-                _ => break,
-            }
-        }
-        Ok(documents)
+        let spec = query_spec(query, parameters);
+        Ok(self
+            .query_json(&spec, partition_key, page_size)
+            .await?
+            .documents)
     }
 
     /// Reads several items from one logical partition.
@@ -656,6 +694,14 @@ impl DirectClient {
                 let item: Value = serde_json::from_slice(body)
                     .map_err(|e| DirectError::Protocol(format!("item json: {e}")))?;
                 self.gateway.create_item(request.partition_key, &item).await
+            }
+            operation_type::UPSERT => {
+                let body = request
+                    .body
+                    .ok_or_else(|| DirectError::Protocol("upsert without body".into()))?;
+                let item: Value = serde_json::from_slice(body)
+                    .map_err(|e| DirectError::Protocol(format!("item json: {e}")))?;
+                self.gateway.upsert_item(request.partition_key, &item).await
             }
             operation_type::PATCH => {
                 let id = request
@@ -970,6 +1016,27 @@ fn json_string_array(value: &str) -> String {
     serde_json::to_string(&[value]).expect("string array serializes")
 }
 
+/// Builds a query document from text and `(name, value)` parameters.
+///
+/// The service requires parameter names to start with `@`; one is added when
+/// the caller omitted it.
+fn query_spec(query: &str, parameters: &[(String, Value)]) -> Value {
+    serde_json::json!({
+        "query": query,
+        "parameters": parameters
+            .iter()
+            .map(|(name, value)| {
+                let name = if name.starts_with('@') {
+                    name.clone()
+                } else {
+                    format!("@{name}")
+                };
+                serde_json::json!({ "name": name, "value": value })
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// Parses a point-read body into one document.
 fn parse_item(body: &[u8]) -> Result<Value> {
     serde_json::from_slice(body).map_err(|e| DirectError::Protocol(format!("item json: {e}")))
@@ -999,6 +1066,17 @@ fn decode_feed(body: &[u8]) -> Result<Vec<Value>> {
             "feed body is neither an envelope nor an array: {other}"
         ))),
     }
+}
+
+/// Result of a query, with the transport metadata a caller needs to record
+/// cost and request counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryOutcome {
+    pub documents: Vec<Value>,
+    /// Request charge summed across continuation pages.
+    pub request_charge: f64,
+    /// Number of service round trips the query took.
+    pub requests: usize,
 }
 
 /// One operation's outcome inside a transactional batch response.
