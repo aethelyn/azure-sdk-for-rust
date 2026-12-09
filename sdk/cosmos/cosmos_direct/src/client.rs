@@ -486,7 +486,11 @@ impl DirectClient {
                     partition_key,
                     if_match: None,
                     continuation: continuation.as_deref(),
-                    range_scoped: true,
+                    // Scope by the logical partition-key value so the service
+                    // returns only rows from this partition. A range id would
+                    // instead select the whole physical partition, which on a
+                    // single-partition container is every logical partition.
+                    range_scoped: false,
                     page_size,
                     body: Some(&body),
                     is_read: true,
@@ -501,47 +505,39 @@ impl DirectClient {
         Ok(documents)
     }
 
-    /// Batched point reads in one logical partition.
+    /// Reads several items from one logical partition.
     ///
-    /// Issues the reads concurrently over multiplexed connections and returns
-    /// the decoded documents in the same order as `ids`; ids that return 404
-    /// are omitted from the result. Transient failures are retried per item.
+    /// Mirrors the .NET SDK's `ReadManyItems`: more than one id is sent as a
+    /// single `SELECT * FROM c WHERE c.id IN (...)` query (one request, ~2.8 RU
+    /// cover charge + per-item RU), which is cheaper and has fewer round trips
+    /// than N point reads. A single id stays a point read, which is ~1 RU and
+    /// avoids the query cover charge.
+    ///
+    /// Ids that do not exist are simply absent from the result; order follows
+    /// the query and is therefore not the input order.
     pub async fn read_many(&self, ids: &[String], partition_key: &str) -> Result<Vec<Value>> {
-        // Warm the replica cache so the parallel reads do not each fetch
-        // `/addresses` on their first attempt.
-        self.replicas().await?;
-        let reads = ids.iter().map(|id| async move {
-            let link = format!("dbs/{}/colls/{}/docs/{}", self.database, self.container, id);
-            self.execute(SendRequest {
-                method: "get",
-                operation: operation_type::READ,
-                resource: resource_type::DOCUMENT,
-                link: &link,
-                document_name: Some(id),
-                partition_key,
-                if_match: None,
-                continuation: None,
-                range_scoped: false,
-                page_size: None,
-                body: None,
-                is_read: true,
-            })
-            .await
-        });
-
-        let results = futures::future::join_all(reads).await;
-        let mut documents = Vec::with_capacity(results.len());
-        for result in results {
-            match result {
-                Ok(response) => documents.push(
-                    serde_json::from_slice(&response.body)
-                        .map_err(|e| DirectError::Protocol(format!("item json: {e}")))?,
-                ),
-                Err(e) if e.is_not_found() => continue,
-                Err(e) => return Err(e),
+        match ids {
+            [] => Ok(Vec::new()),
+            [single] => match self.read_item(single, partition_key).await {
+                Ok(response) => Ok(vec![parse_item(&response.body)?]),
+                Err(e) if e.is_not_found() => Ok(Vec::new()),
+                Err(e) => Err(e),
+            },
+            _ => {
+                let parameters = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| (format!("@id{index}"), Value::String(id.clone())))
+                    .collect::<Vec<_>>();
+                let list = parameters
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let query = format!("SELECT * FROM c WHERE c.id IN ({list})");
+                self.query_items(&query, &parameters, partition_key).await
             }
         }
-        Ok(documents)
     }
 
     /// Executes one operation with retries, replica selection, and session
@@ -900,6 +896,11 @@ fn ordered_for_write(replicas: &[Replica]) -> Vec<Replica> {
 
 fn json_string_array(value: &str) -> String {
     serde_json::to_string(&[value]).expect("string array serializes")
+}
+
+/// Parses a point-read body into one document.
+fn parse_item(body: &[u8]) -> Result<Value> {
+    serde_json::from_slice(body).map_err(|e| DirectError::Protocol(format!("item json: {e}")))
 }
 
 /// Decodes a query/read-feed response body into its documents.
