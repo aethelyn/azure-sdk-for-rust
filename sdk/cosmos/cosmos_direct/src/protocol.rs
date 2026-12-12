@@ -221,6 +221,11 @@ pub struct Response {
     pub activity_id: [u8; 16],
     pub tokens: Vec<Token>,
     pub body: Vec<u8>,
+    /// Whether the gateway served this response instead of a backend replica.
+    ///
+    /// Only set when a caller explicitly opts into gateway fallback; direct
+    /// mode reports `false` for every operation it executes itself.
+    pub via_gateway: bool,
 }
 
 impl Response {
@@ -309,6 +314,7 @@ pub fn decode_response_head(bytes: &[u8]) -> Result<Response, String> {
         activity_id,
         tokens,
         body: Vec::new(),
+        via_gateway: false,
     })
 }
 

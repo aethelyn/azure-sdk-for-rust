@@ -4,6 +4,8 @@
 //! Direct-mode (RNTBD/TCP) Cosmos DB client, scoped to a single physical
 //! partition container.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -12,7 +14,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::error::{DirectError, Result};
-use crate::gateway::GatewayFallback;
+use crate::gateway::GatewayClient;
 use crate::protocol::{self, operation_type, request_token, resource_type, Token, TokenValue};
 use crate::session::{SessionTokens, TokenScope};
 use crate::signing;
@@ -25,9 +27,11 @@ const MAX_ATTEMPTS: u32 = 4;
 /// Backoff base for retryable failures; doubled each attempt.
 const RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
-/// How long resolved replica addresses stay valid before a background refresh is
-/// needed. Single-partition containers rarely change topology, so this is
-/// deliberately long.
+/// How long resolved replica addresses are treated as fresh.
+///
+/// Like the .NET `GatewayAddressCache`, expiry does not block the next request:
+/// the stale set is served immediately and the refresh runs in the background.
+/// A genuine routing failure (410) still forces a synchronous refresh.
 const REPLICA_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// A replica endpoint returned by `/addresses`.
@@ -66,7 +70,29 @@ struct Attempt {
     attempt: u32,
 }
 
+/// Options that select direct-mode behaviour.
+///
+/// Direct mode is chosen once, at construction, exactly like the .NET SDK's
+/// `ConnectionMode.Direct`; an operation never switches transport underneath
+/// the caller. Metadata (addresses, partition-key ranges) is still resolved
+/// through the gateway, which is the only endpoint that serves it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectClientOptions {
+    /// Serve an operation over the gateway after RNTBD is exhausted.
+    ///
+    /// Off by default, matching .NET: a direct-mode client that silently
+    /// replayed traffic over HTTPS would make the reported transport a lie and
+    /// hide replica outages. Enable it only as an explicit availability
+    /// trade-off — responses are then tagged [`protocol::Response::via_gateway`]
+    /// so callers can account for the real transport.
+    pub gateway_fallback: bool,
+}
+
 /// A direct-mode client bound to one database/container, single physical partition.
+///
+/// Cloning shares the connection pool, metadata client, and cached routing, so
+/// the process holds one set of RNTBD sockets per account/container.
+#[derive(Clone)]
 pub struct DirectClient {
     endpoint: Url,
     account_key: Vec<u8>,
@@ -75,14 +101,16 @@ pub struct DirectClient {
     database_rid: String,
     collection_rid: String,
     partition_key_range_id: String,
-    http: reqwest::Client,
+    /// `/addresses` URL for this range, computed once at connect.
+    address_url: String,
+    /// Gateway used for metadata; also the opt-in fallback path.
+    gateway: Arc<GatewayClient>,
+    options: DirectClientOptions,
     pool: ConnectionPool,
-    replicas: Mutex<Option<ReplicaCache>>,
-    session_tokens: Mutex<SessionTokens>,
-    /// Gateway fallback used when no backend replica is reachable.
-    gateway: GatewayFallback,
-    /// Whether to fall back to the gateway when direct TCP fails.
-    gateway_fallback: bool,
+    replicas: Arc<Mutex<Option<ReplicaCache>>>,
+    /// Guards against overlapping background `/addresses` refreshes.
+    refreshing: Arc<AtomicBool>,
+    session_tokens: Arc<Mutex<SessionTokens>>,
 }
 
 impl DirectClient {
@@ -94,6 +122,24 @@ impl DirectClient {
         database: &str,
         container: &str,
     ) -> Result<Self> {
+        Self::connect_with(
+            endpoint,
+            account_key,
+            database,
+            container,
+            DirectClientOptions::default(),
+        )
+        .await
+    }
+
+    /// Creates a client with explicit transport options.
+    pub async fn connect_with(
+        endpoint: Url,
+        account_key: String,
+        database: &str,
+        container: &str,
+        options: DirectClientOptions,
+    ) -> Result<Self> {
         let account_host = endpoint
             .host_str()
             .ok_or_else(|| DirectError::Http("endpoint missing host".into()))?
@@ -102,8 +148,12 @@ impl DirectClient {
             .decode(&account_key)
             .map_err(|e| DirectError::Http(format!("account key is not valid base64: {e}")))?;
         let tls_config = build_tls_config();
-        let gateway =
-            GatewayFallback::new(endpoint.clone(), account_key.clone(), database, container);
+        let gateway = Arc::new(GatewayClient::new(
+            endpoint.clone(),
+            account_key.clone(),
+            database,
+            container,
+        ));
 
         let mut client = Self {
             endpoint,
@@ -113,12 +163,13 @@ impl DirectClient {
             database_rid: String::new(),
             collection_rid: String::new(),
             partition_key_range_id: "0".to_string(),
-            http: reqwest::Client::new(),
-            pool: ConnectionPool::new(tls_config, account_host),
-            replicas: Mutex::new(None),
-            session_tokens: Mutex::new(SessionTokens::new()),
+            address_url: String::new(),
             gateway,
-            gateway_fallback: gateway_fallback_enabled(),
+            options,
+            pool: ConnectionPool::new(tls_config, account_host),
+            replicas: Arc::new(Mutex::new(None)),
+            refreshing: Arc::new(AtomicBool::new(false)),
+            session_tokens: Arc::new(Mutex::new(SessionTokens::new())),
         };
 
         let db = client
@@ -151,6 +202,14 @@ impl DirectClient {
         if let Some(first) = ranges.first() {
             client.partition_key_range_id = first.id.clone();
         }
+        client.address_url = addresses_url(
+            &client.endpoint,
+            &format!(
+                "dbs/{}/colls/{}/docs",
+                client.database_rid, client.collection_rid
+            ),
+            &client.partition_key_range_id,
+        );
         client
             .gateway
             .set_partition_key_ranges(ranges.iter().map(|r| r.id.clone()).collect());
@@ -169,32 +228,63 @@ impl DirectClient {
             .lsn_for(&self.partition_key_range_id)
     }
 
-    /// Returns the container's replica set, using the cached value while fresh.
+    /// Returns the container's replica set.
+    ///
+    /// A cached set is served even when stale: the refresh runs once in the
+    /// background so a resolved point read never waits on `/addresses` (the
+    /// .NET `GatewayAddressCache` behaves the same way and lets 410 drive a
+    /// synchronous refresh). Only the very first call blocks, because there is
+    /// nothing to serve yet.
     pub async fn replicas(&self) -> Result<Vec<Replica>> {
-        {
+        let stale = {
             let cache = self.replicas.lock().await;
-            if let Some(cache) = cache.as_ref() {
-                if cache.fetched_at.elapsed() < REPLICA_CACHE_TTL {
+            match cache.as_ref() {
+                Some(cache) if cache.fetched_at.elapsed() < REPLICA_CACHE_TTL => {
                     return Ok(cache.replicas.clone());
                 }
+                Some(cache) => Some(cache.replicas.clone()),
+                None => None,
             }
+        };
+
+        if let Some(replicas) = stale {
+            self.spawn_replica_refresh();
+            return Ok(replicas);
         }
-        let fresh = self.fetch_replicas().await?;
-        if fresh.is_empty() {
-            return Err(DirectError::Protocol(
-                "no replicas returned by /addresses".into(),
-            ));
+
+        self.refresh_replicas().await
+    }
+
+    /// Refreshes the cached replica set, in the background.
+    ///
+    /// Coalesced with `refreshing` so a burst of operations issues at most one
+    /// `/addresses` round trip, and the task owns only `Arc`-shared state.
+    fn spawn_replica_refresh(&self) {
+        if self
+            .refreshing
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
         }
-        *self.replicas.lock().await = Some(ReplicaCache {
-            replicas: fresh.clone(),
-            fetched_at: tokio::time::Instant::now(),
+        let fetched = fetch_replicas_via(Arc::clone(&self.gateway), self.address_url.clone());
+        let cache = Arc::clone(&self.replicas);
+        let refreshing = Arc::clone(&self.refreshing);
+        tokio::spawn(async move {
+            if let Ok(replicas) = fetched.await {
+                if !replicas.is_empty() {
+                    *cache.lock().await = Some(ReplicaCache {
+                        replicas,
+                        fetched_at: tokio::time::Instant::now(),
+                    });
+                }
+            }
+            refreshing.store(false, std::sync::atomic::Ordering::Release);
         });
-        Ok(fresh)
     }
 
     /// Forces a replica refresh (used after a 410 Gone / routing failure).
     async fn refresh_replicas(&self) -> Result<Vec<Replica>> {
-        let fresh = self.fetch_replicas().await?;
+        let fresh = fetch_replicas_via(Arc::clone(&self.gateway), self.address_url.clone()).await?;
         if fresh.is_empty() {
             return Err(DirectError::Protocol(
                 "no replicas returned by /addresses".into(),
@@ -207,53 +297,7 @@ impl DirectClient {
         Ok(fresh)
     }
 
-    async fn fetch_replicas(&self) -> Result<Vec<Replica>> {
-        let resolve_for = format!(
-            "dbs/{}/colls/{}/docs",
-            self.database_rid, self.collection_rid
-        );
-        let url = format!(
-            "{}/addresses/?$resolveFor={}&$filter={}&$partitionKeyRangeIds={}",
-            self.endpoint.as_str().trim_end_matches('/'),
-            signing::urlencode(&resolve_for),
-            signing::urlencode("protocol eq rntbd"),
-            self.partition_key_range_id,
-        );
-        let body = self
-            .gateway_request(&url, "get", "docs", &self.collection_rid.to_lowercase())
-            .await?;
-        let doc: Value = serde_json::from_slice(&body)
-            .map_err(|e| DirectError::Protocol(format!("addresses json: {e}")))?;
-        let addresses = doc
-            .get("Addresss")
-            .or_else(|| doc.get("Addresses"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| DirectError::Protocol(format!("addresses shape: {doc}")))?;
-
-        let mut replicas = Vec::new();
-        for address in addresses {
-            // Server-side typo: the field is `physcialUri`.
-            let Some(uri) = address.get("physcialUri").and_then(Value::as_str) else {
-                continue;
-            };
-            if address.get("protocol").and_then(Value::as_str) != Some("rntbd") {
-                continue;
-            }
-            let parsed = Url::parse(uri)
-                .map_err(|e| DirectError::Protocol(format!("replica uri {uri}: {e}")))?;
-            replicas.push(Replica {
-                replica_path: parsed.path().trim_end_matches('/').to_string(),
-                uri: parsed,
-                is_primary: address
-                    .get("isPrimary")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            });
-        }
-        Ok(replicas)
-    }
-
-    /// Fetches all partition-key ranges for the container.
+    /// Fetches the container's partition-key ranges through the gateway.
     pub async fn fetch_partition_key_ranges(&self) -> Result<Vec<crate::PartitionKeyRange>> {
         let url = format!(
             "{}/dbs/{}/colls/{}/pkranges",
@@ -261,11 +305,9 @@ impl DirectClient {
             self.database_rid,
             self.collection_rid
         );
-        let body = self
-            .gateway_request(&url, "get", "pkranges", &self.collection_rid.to_lowercase())
+        let doc = self
+            .gateway_get(&url, "pkranges", &self.collection_rid.to_lowercase())
             .await?;
-        let doc: Value = serde_json::from_slice(&body)
-            .map_err(|e| DirectError::Protocol(format!("pkranges json: {e}")))?;
         let ranges = doc
             .get("PartitionKeyRanges")
             .and_then(Value::as_array)
@@ -280,48 +322,10 @@ impl DirectClient {
             .collect())
     }
 
-    async fn gateway_get(&self, path: &str, resource_type: &str, link: &str) -> Result<Value> {
-        let url = format!(
-            "{}/{}",
-            self.endpoint.as_str().trim_end_matches('/'),
-            path.trim_start_matches('/')
-        );
-        let body = self
-            .gateway_request(&url, "get", resource_type, link)
-            .await?;
+    async fn gateway_get(&self, url: &str, resource_type: &str, link: &str) -> Result<Value> {
+        let body = self.gateway.get(url, resource_type, link).await?;
         serde_json::from_slice(&body)
             .map_err(|e| DirectError::Protocol(format!("gateway json: {e}")))
-    }
-
-    /// Performs a gateway (HTTPS) request. Used for metadata and `/addresses`.
-    async fn gateway_request(
-        &self,
-        url: &str,
-        method: &str,
-        resource_type: &str,
-        link: &str,
-    ) -> Result<Vec<u8>> {
-        let (date, auth) = self.sign(method, resource_type, link);
-        let response = self
-            .http
-            .get(url)
-            .header("Authorization", auth)
-            .header("x-ms-date", date)
-            .header("x-ms-version", X_MS_VERSION)
-            .header("x-ms-documentdb-query-enablecrosspartition", "True")
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await?;
-        let status = response.status().as_u16() as u32;
-        let bytes = response.bytes().await?.to_vec();
-        if status >= 400 {
-            return Err(DirectError::Cosmos {
-                status,
-                sub_status: None,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-            });
-        }
-        Ok(bytes)
     }
 
     /// Patches an item by id.
@@ -537,6 +541,7 @@ impl DirectClient {
         let mut documents = Vec::new();
         let mut charge = 0.0;
         let mut requests = 0usize;
+        let mut via_gateway = false;
         loop {
             let response = self
                 .execute(SendRequest {
@@ -563,6 +568,7 @@ impl DirectClient {
                 })
                 .await?;
             requests += 1;
+            via_gateway |= response.via_gateway;
             charge += response.request_charge().unwrap_or(0.0);
             documents.extend(decode_feed(&response.body)?);
             match response.continuation_token() {
@@ -574,6 +580,7 @@ impl DirectClient {
             documents,
             request_charge: charge,
             requests,
+            via_gateway,
         })
     }
 
@@ -654,8 +661,8 @@ impl DirectClient {
                 }
                 Err(error) if error.is_retryable() && attempt_no < MAX_ATTEMPTS => {
                     // A replica that cannot be reached at all will not come back
-                    // within a request; go straight to the gateway instead of
-                    // burning several connect timeouts.
+                    // within a request; stop retrying and surface the failure
+                    // (or the explicitly opted-in gateway path).
                     if matches!(error, DirectError::Transport(_)) {
                         return self.finish_error(&request, error).await;
                     }
@@ -670,15 +677,19 @@ impl DirectClient {
         }
     }
 
-    /// Either falls back to the gateway or surfaces the final error.
+    /// Either serves the request through the explicitly enabled gateway
+    /// fallback or surfaces the transport error unchanged.
     async fn finish_error(
         &self,
         request: &SendRequest<'_>,
         error: DirectError,
     ) -> Result<protocol::Response> {
-        // Backend hosts can be taken down for maintenance at any time; serve the
-        // operation through the gateway instead of failing the caller.
-        if self.gateway_fallback && is_direct_unavailable(&error) {
+        // Default: fail with the real error. Silently replaying over HTTPS
+        // would misreport the transport and hide replica outages, which is
+        // exactly what .NET's direct mode avoids.
+        // Fallback is an explicit option, never an environment side effect:
+        // the selected transport must be knowable at construction.
+        if self.options.gateway_fallback && is_direct_unavailable(&error) {
             return self.gateway_for(request).await;
         }
         Err(error)
@@ -1016,6 +1027,51 @@ fn json_string_array(value: &str) -> String {
     serde_json::to_string(&[value]).expect("string array serializes")
 }
 
+/// Builds the `/addresses` URL for one physical partition range.
+fn addresses_url(endpoint: &Url, resolve_for: &str, partition_key_range_id: &str) -> String {
+    format!(
+        "{}/addresses/?$resolveFor={}&$filter={}&$partitionKeyRangeIds={}",
+        endpoint.as_str().trim_end_matches('/'),
+        signing::urlencode(resolve_for),
+        signing::urlencode("protocol eq rntbd"),
+        partition_key_range_id,
+    )
+}
+
+/// Resolves the RNTBD replica set for one physical partition range.
+async fn fetch_replicas_via(gateway: Arc<GatewayClient>, url: String) -> Result<Vec<Replica>> {
+    let body = gateway.get(&url, "docs", "docs").await?;
+    let doc: Value = serde_json::from_slice(&body)
+        .map_err(|e| DirectError::Protocol(format!("addresses json: {e}")))?;
+    let addresses = doc
+        .get("Addresss")
+        .or_else(|| doc.get("Addresses"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| DirectError::Protocol(format!("addresses shape: {doc}")))?;
+
+    let mut replicas = Vec::new();
+    for address in addresses {
+        // Server-side typo: the field is `physcialUri`.
+        let Some(uri) = address.get("physcialUri").and_then(Value::as_str) else {
+            continue;
+        };
+        if address.get("protocol").and_then(Value::as_str) != Some("rntbd") {
+            continue;
+        }
+        let parsed = Url::parse(uri)
+            .map_err(|e| DirectError::Protocol(format!("replica uri {uri}: {e}")))?;
+        replicas.push(Replica {
+            replica_path: parsed.path().trim_end_matches('/').to_string(),
+            uri: parsed,
+            is_primary: address
+                .get("isPrimary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    Ok(replicas)
+}
+
 /// Builds a query document from text and `(name, value)` parameters.
 ///
 /// The service requires parameter names to start with `@`; one is added when
@@ -1077,6 +1133,8 @@ pub struct QueryOutcome {
     pub request_charge: f64,
     /// Number of service round trips the query took.
     pub requests: usize,
+    /// Whether any page was served by the gateway through an opt-in fallback.
+    pub via_gateway: bool,
 }
 
 /// One operation's outcome inside a transactional batch response.
@@ -1134,19 +1192,8 @@ fn decode_batch(body: &[u8]) -> Result<Vec<BatchOperationResult>> {
         .collect()
 }
 
-/// Whether `COSMOS_DIRECT_GATEWAY_FALLBACK` enables gateway fallback (default on).
-fn gateway_fallback_enabled() -> bool {
-    match std::env::var("COSMOS_DIRECT_GATEWAY_FALLBACK") {
-        Ok(value) => !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        ),
-        Err(_) => true,
-    }
-}
-
-/// Whether an error means every backend replica is out of reach, so the
-/// operation should be served by the gateway instead.
+/// Whether an error means every backend replica is out of reach, so an
+/// explicitly opted-in gateway fallback should serve the operation instead.
 fn is_direct_unavailable(error: &DirectError) -> bool {
     match error {
         DirectError::Transport(_) | DirectError::Http(_) => true,

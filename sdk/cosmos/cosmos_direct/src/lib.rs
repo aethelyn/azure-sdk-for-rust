@@ -38,8 +38,30 @@ pub mod session;
 pub(crate) mod signing;
 pub mod transport;
 
-pub use client::{BatchOperationResult, DirectClient, QueryOutcome, Replica};
+pub use client::{BatchOperationResult, DirectClient, DirectClientOptions, QueryOutcome, Replica};
 pub use error::{DirectError, Result};
+
+/// The transport that served one operation.
+///
+/// Direct mode is not a per-request decision: data-plane operations run over
+/// RNTBD unless a caller explicitly opts into gateway fallback, in which case
+/// the response carries [`protocol::Response::via_gateway`] and this label says
+/// `Gateway`. Diagnostics should report this value rather than assuming the
+/// configured mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Transport {
+    Direct,
+    Gateway,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Gateway => "gateway",
+        }
+    }
+}
 
 /// A single partition-key range resolved from `/pkranges`.
 #[derive(Clone, Debug)]

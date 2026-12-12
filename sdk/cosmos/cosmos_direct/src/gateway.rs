@@ -1,13 +1,23 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Gateway (HTTPS) fallback for data-plane operations.
+//! Gateway (HTTPS) client for metadata, plus an explicit data-plane escape
+//! hatch.
 //!
-//! When a backend replica is unreachable — for example while its host is
-//! undergoing maintenance — direct-mode operations can be served through the
-//! regional gateway instead. The gateway path is the same REST surface the
-//! `azure_data_cosmos` SDK uses, so this is a compatibility escape hatch rather
-//! than a second protocol implementation.
+//! Direct mode is a *transport* choice, not a per-request fallback: like the
+//! .NET SDK, every data-plane operation runs over RNTBD once direct mode is
+//! selected, and failures surface to the caller instead of being silently
+//! replayed over HTTPS. The gateway is used for what only it can serve —
+//! database/container metadata, `/addresses`, and `/pkranges` — through the
+//! same keep-alive connection pool the data plane uses, so metadata refreshes
+//! do not pay a cold TCP/TLS handshake.
+//!
+//! [`GatewayClient::fallback_item_operation`] exists only for callers that
+//! deliberately opt in (`DirectClientOptions::gateway_fallback`), and every
+//! response it returns is marked `via_gateway` so diagnostics never report a
+//! gateway round trip as direct traffic.
+
+use std::time::Duration;
 
 use serde_json::Value;
 use url::Url;
@@ -17,16 +27,28 @@ use crate::protocol::{self, response_token, Token, TokenValue};
 use crate::signing;
 use crate::X_MS_VERSION;
 
-/// Serves item operations over the gateway HTTP endpoint.
-pub struct GatewayFallback {
+/// How long an idle metadata connection stays pooled.
+///
+/// Telegram traffic is bursty; without this the pool drains during quiet
+/// periods and the first request afterwards pays a fresh handshake (the
+/// artifact that looked like "gateway latency" in production).
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// TCP keepalive for pooled metadata connections.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+
+/// Serves metadata and opt-in item operations over the gateway HTTP endpoint.
+pub struct GatewayClient {
     endpoint: Url,
     account_key: Vec<u8>,
     database: String,
     container: String,
     http: reqwest::Client,
-    /// Physical partition ids, sent as `x-ms-documentdb-partitionkeyrangeid`
-    /// by range-scoped queries.
-    partition_key_range_ids: Vec<String>,
+    /// Physical partition ids that range-scoped queries target.
+    ///
+    /// Interior mutability keeps the metadata client usable through the
+    /// `Arc<GatewayClient>` a connected client holds.
+    partition_key_range_ids: std::sync::RwLock<Vec<String>>,
 }
 
 /// One gateway call: signing inputs plus the HTTP shape to send.
@@ -46,21 +68,58 @@ struct GatewayRequest<'a> {
     body: Option<Vec<u8>>,
 }
 
-impl GatewayFallback {
+impl GatewayClient {
     pub fn new(endpoint: Url, account_key: Vec<u8>, database: &str, container: &str) -> Self {
+        let http = reqwest::Client::builder()
+            .tcp_keepalive(TCP_KEEPALIVE)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .pool_max_idle_per_host(4)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             endpoint,
             account_key,
             database: database.to_string(),
             container: container.to_string(),
-            http: reqwest::Client::new(),
-            partition_key_range_ids: Vec::new(),
+            http,
+            partition_key_range_ids: std::sync::RwLock::new(Vec::new()),
         }
     }
 
     /// Sets the physical partition ids that range-scoped queries target.
-    pub fn set_partition_key_ranges(&mut self, ids: Vec<String>) {
-        self.partition_key_range_ids = ids;
+    pub fn set_partition_key_ranges(&self, ids: Vec<String>) {
+        *self
+            .partition_key_range_ids
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ids;
+    }
+
+    /// Issues a signed `GET` for a metadata resource and returns the raw body.
+    ///
+    /// `url` is the absolute endpoint URL; `link` is the resource link used for
+    /// signing (`dbs/<db>/colls/<coll>` and friends).
+    pub async fn get(&self, url: &str, resource_type: &str, link: &str) -> Result<Vec<u8>> {
+        let (date, auth) = signing::sign(&self.account_key, "get", resource_type, link);
+        let response = self
+            .http
+            .get(url)
+            .header("Authorization", auth)
+            .header("x-ms-date", date)
+            .header("x-ms-version", X_MS_VERSION)
+            .header("x-ms-documentdb-query-enablecrosspartition", "True")
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?;
+        let status = response.status().as_u16() as u32;
+        let bytes = response.bytes().await?.to_vec();
+        if status >= 400 {
+            return Err(DirectError::Cosmos {
+                status,
+                sub_status: None,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+        Ok(bytes)
     }
 
     /// Runs a query through the gateway.
@@ -79,11 +138,18 @@ impl GatewayFallback {
             ("x-ms-documentdb-isquery", "true".to_string()),
             ("content-type", "application/query+json".to_string()),
         ];
-        if !self.partition_key_range_ids.is_empty() {
-            headers.push((
-                "x-ms-documentdb-partitionkeyrangeid",
-                self.partition_key_range_ids.join(","),
-            ));
+        if !self
+            .partition_key_range_ids
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+        {
+            let ids = self
+                .partition_key_range_ids
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .join(",");
+            headers.push(("x-ms-documentdb-partitionkeyrangeid", ids));
         }
         if let Some(token) = continuation {
             headers.push(("x-ms-continuation", token.to_string()));
@@ -331,6 +397,7 @@ impl GatewayFallback {
         Ok(protocol::Response {
             status,
             activity_id: *uuid::Uuid::new_v4().as_bytes(),
+            via_gateway: true,
             tokens,
             body: bytes,
         })
